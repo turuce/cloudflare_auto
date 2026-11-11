@@ -273,3 +273,26 @@ class Cloudflare:
                 raise CFError(f"List bulk operation failed: {res.get('error')}")
             time.sleep(2)
         raise CFError(f"List bulk operation {op_id} did not finish within {timeout}s")
+
+    # --------------------------------------------------------------------------- #
+# Data collection
+# --------------------------------------------------------------------------- #
+Q_HTTP = """
+query ($zone: string, $filter: ZoneHttpRequestsAdaptiveGroupsFilter_InputObject) {
+  viewer { zones(filter: {zoneTag: $zone}) {
+    rows: httpRequestsAdaptiveGroups(limit: 10000, filter: $filter, orderBy: [count_DESC]) {
+      count
+      dimensions { %s }
+    }
+  } }
+}"""
+
+Q_FW = """
+query ($zone: string, $filter: ZoneFirewallEventsAdaptiveGroupsFilter_InputObject) {
+  viewer { zones(filter: {zoneTag: $zone}) {
+    rows: firewallEventsAdaptiveGroups(limit: 10000, filter: $filter, orderBy: [count_DESC]) {
+      count
+      dimensions { clientIP action source ruleId }
+    }
+  } }
+}"""
