@@ -296,3 +296,10 @@ query ($zone: string, $filter: ZoneFirewallEventsAdaptiveGroupsFilter_InputObjec
     }
   } }
 }"""
+
+IP_DIMS = "clientIP clientAsn clientCountryName edgeResponseStatus"
+DETAIL_DIMS = "clientIP clientRequestHTTPMethodName clientRequestPath clientRequestQuery edgeResponseStatus userAgent"
+
+def _rows(data: dict) -> list[dict]:
+    zones = (data.get("viewer") or {}).get("zones") or []
+    return (zones[0].get("rows") or []) if zones else []
