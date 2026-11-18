@@ -303,3 +303,27 @@ DETAIL_DIMS = "clientIP clientRequestHTTPMethodName clientRequestPath clientRequ
 def _rows(data: dict) -> list[dict]:
     zones = (data.get("viewer") or {}).get("zones") or []
     return (zones[0].get("rows") or []) if zones else []
+
+def fetch_traffic(cf: Cloudflare, zone: str, since: dt.datetime, until: dt.datetime,
+                  hosts: list[str]) -> tuple[list, list, list]:
+    http_filter: dict[str, Any] = {"datetime_geq": iso(since), "datetime_lt": iso(until), "requestSource": "eyeball"}
+    fw_filter: dict[str, Any] = {"datetime_geq": iso(since), "datetime_lt": iso(until)}
+    if hosts:
+        http_filter["clientRequestHTTPHost_in"] = hosts
+        fw_filter["clientRequestHTTPHost_in"] = hosts
+
+    ip_rows = _rows(cf.graphql(Q_HTTP % IP_DIMS, {"zone": zone, "filter": http_filter}))
+    try:
+        detail_rows = _rows(cf.graphql(Q_HTTP % DETAIL_DIMS, {"zone": zone, "filter": http_filter}))
+    except CFError as exc:
+        if "clientRequestQuery" not in str(exc):
+            raise
+        log.warning("clientRequestQuery unavailable on this plan; inspecting paths only")
+        detail_rows = _rows(cf.graphql(Q_HTTP % DETAIL_DIMS.replace(" clientRequestQuery", ""),
+                                       {"zone": zone, "filter": http_filter}))
+    fw_rows = _rows(cf.graphql(Q_FW, {"zone": zone, "filter": fw_filter}))
+
+    for name, rows in (("ip", ip_rows), ("detail", detail_rows), ("firewall", fw_rows)):
+        if len(rows) >= 10000:
+            log.warning("%s query hit the 10,000 row limit; reduce window_minutes for full coverage", name)
+    return ip_rows, detail_rows, fw_rows
