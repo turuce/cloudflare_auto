@@ -327,3 +327,43 @@ def fetch_traffic(cf: Cloudflare, zone: str, since: dt.datetime, until: dt.datet
         if len(rows) >= 10000:
             log.warning("%s query hit the 10,000 row limit; reduce window_minutes for full coverage", name)
     return ip_rows, detail_rows, fw_rows
+
+# --------------------------------------------------------------------------- #
+# Detection
+# --------------------------------------------------------------------------- #
+@dataclasses.dataclass
+class Suspect:
+    subject: Net
+    reasons: dict[str, int] = dataclasses.field(default_factory=dict)
+    requests: int = 0
+    errors: int = 0
+    login_failures: int = 0
+    waf_events: int = 0
+    asns: set[str] = dataclasses.field(default_factory=set)
+    countries: set[str] = dataclasses.field(default_factory=set)
+    paths: set[str] = dataclasses.field(default_factory=set)
+    evidence: list[str] = dataclasses.field(default_factory=list)
+
+    def add(self, reason: str, points: int, cap: int | None = None) -> None:
+        total = self.reasons.get(reason, 0) + points
+        self.reasons[reason] = min(total, cap) if cap is not None else total
+
+    def note(self, text: str) -> None:
+        if len(self.evidence) < 6:
+            self.evidence.append(safe(text))
+
+    @property
+    def score(self) -> int:
+        return sum(self.reasons.values())
+
+    @property
+    def hard(self) -> bool:
+        return any(r.startswith(HARD_REASONS_PREFIX) for r in self.reasons)
+
+    def to_dict(self) -> dict:
+        return {
+            "subject": subject_str(self.subject), "score": self.score, "reasons": self.reasons,
+            "requests": self.requests, "errors": self.errors, "waf_events": self.waf_events,
+            "login_failures": self.login_failures, "asns": sorted(self.asns),
+            "countries": sorted(self.countries), "evidence": self.evidence,
+        }
