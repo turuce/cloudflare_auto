@@ -367,3 +367,111 @@ class Suspect:
             "login_failures": self.login_failures, "asns": sorted(self.asns),
             "countries": sorted(self.countries), "evidence": self.evidence,
         }
+
+def score_traffic(ip_rows: list, detail_rows: list, fw_rows: list, cfg: dict,
+                  window_minutes: int, skip: Callable[[Net], bool]) -> list[Suspect]:
+    th, w, caps = cfg["thresholds"], cfg["scoring"]["weights"], cfg["scoring"]["caps"]
+    signatures = {name: re.compile(rx, re.I) for name, rx in cfg["signatures"].items()}
+    sensitive = compile_any(cfg["sensitive_paths"])
+    scanner_ua = compile_any(cfg["scanner_user_agents"])
+    susp_ua = compile_any(cfg["suspicious_user_agents"])
+    login_rx = compile_any(cfg["login_paths"])
+    error_statuses = set(th["error_statuses"])
+    login_statuses = set(th["login_failure_statuses"])
+    waf_actions = set(cfg["waf"]["count_actions"])
+    ignore_rules = set(cfg["waf"]["ignore_rule_ids"])
+
+    suspects: dict[Net, Suspect] = {}
+    skipped: dict[Net, bool] = {}
+
+    def get(ip: str | None) -> Suspect | None:
+        if not ip:
+            return None
+        try:
+            net = subject_for(ip, cfg["ipv6_prefix"])
+        except ValueError:
+            return None
+        if net not in skipped:
+            skipped[net] = skip(net)
+        if skipped[net]:
+            return None
+        return suspects.setdefault(net, Suspect(net))
+
+    # 1. Volume and error ratio
+    for row in ip_rows:
+        d, n = row["dimensions"], int(row["count"])
+        s = get(d.get("clientIP"))
+        if not s:
+            continue
+        s.requests += n
+        if int(d.get("edgeResponseStatus") or 0) in error_statuses:
+            s.errors += n
+        if d.get("clientAsn"):
+            s.asns.add(str(d["clientAsn"]))
+        if d.get("clientCountryName"):
+            s.countries.add(d["clientCountryName"])
+
+    # 2. Payloads, sensitive paths, user agents, login abuse
+    for row in detail_rows:
+        d, n = row["dimensions"], int(row["count"])
+        s = get(d.get("clientIP"))
+        if not s:
+            continue
+        payload = normalise_payload(d.get("clientRequestPath"), d.get("clientRequestQuery"))
+        path = normalise_payload(d.get("clientRequestPath"))
+        status = int(d.get("edgeResponseStatus") or 0)
+        ua = d.get("userAgent") or ""
+
+        for name, rx in signatures.items():
+            if rx.search(payload):
+                if f"sig:{name}" not in s.reasons:
+                    s.note(f"{name}: {payload}")
+                s.add(f"sig:{name}", w["signature_hit"], cap=w["signature_hit"])
+
+        if sensitive and sensitive.search(path) and path not in s.paths:
+            s.paths.add(path)
+            s.note(f"probe: {path} -> {status}")
+            s.add("sensitive_path", w["sensitive_path"], cap=caps["sensitive_path"])
+
+        if not ua.strip():
+            s.add("empty_ua", w["empty_ua"], cap=w["empty_ua"])
+        elif scanner_ua and scanner_ua.search(ua):
+            if "scanner_ua" not in s.reasons:
+                s.note(f"ua: {ua}")
+            s.add("scanner_ua", w["scanner_ua"], cap=w["scanner_ua"])
+        elif susp_ua and susp_ua.search(ua):
+            s.add("suspicious_ua", w["suspicious_ua"], cap=w["suspicious_ua"])
+
+        if (login_rx and login_rx.search(path)
+                and (d.get("clientRequestHTTPMethodName") or "").upper() == "POST"
+                and status in login_statuses):
+            s.login_failures += n
+
+    # 3. WAF / security events
+    for row in fw_rows:
+        d, n = row["dimensions"], int(row["count"])
+        if d.get("action") not in waf_actions or d.get("ruleId") in ignore_rules:
+            continue
+        s = get(d.get("clientIP"))
+        if s:
+            s.waf_events += n
+
+    # 4. Behavioural thresholds
+    rate_limit = th["rate_per_minute"] * window_minutes
+    for s in suspects.values():
+        if s.requests >= rate_limit:
+            s.add("high_rate", w["high_rate"])
+            s.note(f"rate: {s.requests} requests in {window_minutes} min")
+        if s.requests >= th["error_ratio_min_requests"] and s.errors / s.requests >= th["error_ratio"]:
+            s.add("error_ratio", w["error_ratio"])
+            s.note(f"errors: {s.errors}/{s.requests} client errors")
+        if s.login_failures >= th["login_failures"]:
+            s.add("login_abuse", w["login_abuse"])
+            s.note(f"login: {s.login_failures} failed POSTs")
+        if s.waf_events >= th["waf_min_events"]:
+            s.add("waf", w["waf_event"] * s.waf_events, cap=caps["waf_event"])
+
+    allow_asns = {str(a) for a in cfg["allowlist"]["asns"]}
+    result = [s for s in suspects.values()
+              if s.score > 0 and not (allow_asns and s.asns & allow_asns)]
+    return sorted(result, key=lambda s: s.score, reverse=True)
